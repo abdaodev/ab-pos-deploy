@@ -10,13 +10,13 @@ on:
 
 permissions: {}
 concurrency:
-  group: client-release-draft
+  group: client-release
   cancel-in-progress: false
 env:
   REQUESTED: ${{ inputs.tag || 'latest' }}
 
 jobs:
-  draft:
+  publish:
     permissions:
       contents: write
     if: github.repository == 'abdaodev/ab-pos-deploy' && github.ref == 'refs/heads/main'
