@@ -15,7 +15,9 @@ env:
   TAG: ${{ inputs.tag }}
 
 jobs:
-  verify:
+  draft:
+    permissions:
+      contents: write
     if: github.repository == 'abdaodev/ab-pos-deploy' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: private-release-read
@@ -70,8 +72,8 @@ jobs:
           tag = os.environ["TAG"]
           repo = "abdaodev/ab-pos-deploy-private"
           release = json.loads(gh("api", f"repos/{repo}/releases/tags/{tag}"))
-          output = Path("verified")
-          output.mkdir()
+          output = Path(os.environ["RUNNER_TEMP"]) / "verified"
+          output.mkdir(mode=0o700)
           for binary, sidecar in select(release, tag):
               for asset, limit in ((binary, 256 * 1024**2), (sidecar, 256)):
                   if not 0 < asset["size"] <= limit or asset["state"] != "uploaded":
@@ -84,24 +86,6 @@ jobs:
                   else:
                       check_pair(binary["name"], binary_digest, data)
                   (output / asset["name"]).write_bytes(data)
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: clients-${{ github.run_attempt }}
-          path: verified/
-          retention-days: 1
-          compression-level: 0
-          if-no-files-found: error
-
-  draft:
-    needs: verify
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: clients-${{ github.run_attempt }}
-          path: verified
       - name: Create draft on the dispatched public commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -116,6 +100,7 @@ jobs:
             echo "Tag or release already exists. Review it before continuing."
             exit 1
           fi
+          cd "$RUNNER_TEMP"
           files=(verified/*)
           [[ ${#files[@]} == 6 ]]
           for client in geth lighthouse reth; do
@@ -127,3 +112,6 @@ jobs:
             (cd verified && sha256sum --strict --status -c "$name.sha256")
           done
           gh release create "$TAG" "${files[@]}" --repo "$REPO" --target "$TARGET" --draft --title "$TAG" --notes ""
+      - name: Clean verified files
+        if: always()
+        run: rm -rf -- "${RUNNER_TEMP:?}/verified"
