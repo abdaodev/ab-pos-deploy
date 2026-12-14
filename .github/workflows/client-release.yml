@@ -3,16 +3,17 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published source release tag (for example v0.5.1)
-        required: true
+        description: Latest stable release or an exact tag (for example v0.5.1)
+        required: false
+        default: latest
         type: string
 
 permissions: {}
 concurrency:
-  group: client-draft-${{ inputs.tag }}
+  group: client-release-draft
   cancel-in-progress: false
 env:
-  TAG: ${{ inputs.tag }}
+  REQUESTED: ${{ inputs.tag || 'latest' }}
 
 jobs:
   draft:
@@ -23,7 +24,7 @@ jobs:
     environment: private-release-read
     steps:
       - name: Validate tag
-        run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+        run: '[[ "$REQUESTED" == latest || "$REQUESTED" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
       - id: app
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
@@ -69,9 +70,17 @@ jobs:
               if not re.fullmatch(pattern, checksum):
                   raise ValueError("Invalid checksum sidecar")
 
-          tag = os.environ["TAG"]
+          requested = os.environ["REQUESTED"]
           repo = "abdaodev/ab-pos-deploy-private"
-          release = json.loads(gh("api", f"repos/{repo}/releases/tags/{tag}"))
+          endpoint = "latest" if requested == "latest" else f"tags/{requested}"
+          release = json.loads(gh("api", f"repos/{repo}/releases/{endpoint}"))
+          tag = release["tag_name"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or requested not in ("latest", tag):
+              raise ValueError("Unexpected source release tag")
+          if release["draft"] is not False or release["prerelease"] is not False:
+              raise ValueError("Expected a published stable release")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"TAG={tag}", file=env)
           output = Path(os.environ["RUNNER_TEMP"]) / "verified"
           output.mkdir(mode=0o700)
           for binary, sidecar in select(release, tag):
