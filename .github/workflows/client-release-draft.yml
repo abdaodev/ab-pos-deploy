@@ -1,4 +1,4 @@
-name: Prepare client release draft
+name: Publish Client Release
 on:
   workflow_dispatch:
     inputs:
