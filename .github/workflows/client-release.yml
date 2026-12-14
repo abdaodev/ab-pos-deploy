@@ -21,7 +21,7 @@ jobs:
       contents: write
     if: github.repository == 'abdaodev/ab-pos-deploy' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: private-release-read
+    environment: 'private release read'
     steps:
       - name: Validate tag
         run: '[[ "$REQUESTED" == latest || "$REQUESTED" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
@@ -95,7 +95,7 @@ jobs:
                   else:
                       check_pair(binary["name"], binary_digest, data)
                   (output / asset["name"]).write_bytes(data)
-      - name: Create draft on the dispatched public commit
+      - name: Stage and publish verified assets
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ github.sha }}
@@ -103,12 +103,6 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          releases=$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[].tag_name')
-          refs=$(gh api "repos/$REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
-          if grep -Fxq "$TAG" <<< "$releases" || grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
-            echo "Tag or release already exists. Review it before continuing."
-            exit 1
-          fi
           cd "$RUNNER_TEMP"
           files=(verified/*)
           [[ ${#files[@]} == 6 ]]
@@ -120,7 +114,57 @@ jobs:
             [[ -f "verified/$name.sha256" && ! -L "verified/$name.sha256" ]]
             (cd verified && sha256sum --strict --status -c "$name.sha256")
           done
-          gh release create "$TAG" "${files[@]}" --repo "$REPO" --target "$TARGET" --draft --title "$TAG" --notes ""
+          python3 - <<'PY'
+          import hashlib, http.client, json, os, subprocess
+          from pathlib import Path
+          
+          def api(path, *args):
+              raw = subprocess.check_output(["gh", "api", path, *args], stderr=subprocess.DEVNULL)
+              return json.loads(raw)
+          
+          def upload(repo, release_id, path):
+              conn = http.client.HTTPSConnection("uploads.github.com", timeout=180)
+              try:
+                  with path.open("rb") as data:
+                      conn.request("POST", f"/repos/{repo}/releases/{release_id}/assets?name={path.name}", data,
+                                   {"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                                    "Content-Type": "application/octet-stream", "Content-Length": str(path.stat().st_size)})
+                      if conn.getresponse().status != 201:
+                          raise RuntimeError("Release asset upload failed")
+              finally:
+                  conn.close()
+          
+          def publish(repo, tag, target, expected, paths):
+              base = f"repos/{repo}"
+              def check_refs():
+                  if any(ref["ref"] == f"refs/tags/{tag}" for ref in api(f"{base}/git/matching-refs/tags/{tag}")):
+                      raise ValueError("Tag already exists")
+              check_refs()
+              if any(r["tag_name"] == tag for page in api(f"{base}/releases?per_page=100", "--paginate", "--slurp") for r in page):
+                  raise ValueError("Release or draft already exists")
+              draft = api(f"{base}/releases", "-X", "POST", "-f", f"tag_name={tag}", "-f", f"name={tag}",
+                          "-f", f"target_commitish={target}", "-F", "draft=true")
+              if draft["draft"] is not True or draft["tag_name"] != tag:
+                  raise RuntimeError("Unexpected staging release")
+              release_id = int(draft["id"])
+              endpoint = f"{base}/releases/{release_id}"
+              for path in paths:
+                  upload(repo, release_id, path)
+              staged = api(endpoint)
+              assets = staged["assets"]
+              remote = {a["name"]: (a["size"], a["digest"], a["state"]) for a in assets}
+              if (staged["draft"] is not True or staged["prerelease"] is not False or staged["tag_name"] != tag
+                      or staged["target_commitish"] != target or len(assets) != 6 or remote != expected):
+                  raise RuntimeError("Staged release verification failed")
+              check_refs()
+              published = api(endpoint, "-X", "PATCH", "-F", "draft=false", "-f", "make_latest=legacy")
+              if published["draft"] is not False or published["tag_name"] != tag:
+                  raise RuntimeError("Unexpected publication response")
+          
+          paths = sorted(Path("verified").iterdir())
+          expected = {p.name: (p.stat().st_size, "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest(), "uploaded") for p in paths}
+          publish(os.environ["REPO"], os.environ["TAG"], os.environ["TARGET"], expected, paths)
+          PY
       - name: Clean verified files
         if: always()
         run: rm -rf -- "${RUNNER_TEMP:?}/verified"
